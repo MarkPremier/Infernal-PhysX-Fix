@@ -81,3 +81,7 @@ The connections are a short Lua script inside the DLL (`script.cpp`), run after 
 
 `build.cmd` builds `build\PhysXLoader.dll` and the test program (Visual Studio, x86). It needs the PhysX 2.8.4 SDK headers in `sdk284\`, which are not included.
 `tests\run.ps1 -Game "X:\path\to\Infernal\game" -Modes gpu,cpu,off` runs every fluid template outside the game.
+
+## License
+
+MIT, see [LICENSE](LICENSE). It covers this project only, not the game or the PhysX runtimes.
