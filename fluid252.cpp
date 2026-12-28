@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include <windows.h>
+#include <math.h>
 #include <algorithm>
 #include <map>
 #include <memory>
@@ -12,7 +13,7 @@ using namespace px252;
 static BridgeLogFn g_log;
 static int g_mode;
 static float g_maxEdge;
-static bool g_verbose;
+static bool g_verbose, g_smooth;
 static std::recursive_mutex g_mutex;
 #define LOCK std::lock_guard<std::recursive_mutex> lock(g_mutex)
 
@@ -26,15 +27,24 @@ static bool Finite(float f) { return _finite(f) != 0; }
 
 class Fluid;
 
+// A game object that can move. Its copy in the fluid scene is made when the first fluid needs it.
+struct Mover {
+    std::vector<BrShape> shapes; std::vector<std::vector<Vec3>> points; std::vector<unsigned> index;   // index: which game shape each came from
+    void* twin = nullptr; bool failed = false; float pose[12];
+};
+
 struct FxScene {
     void* scene; void* twin;
     std::map<void*, std::vector<void*>> statics;    // game actor -> collision copies
+    std::map<void*, Mover> movers;                  // game actor -> moving copy
+    bool moversSynced = false;                      // false: fluids were idle, so place the copies without sweeping them
     std::vector<Fluid*> fluids;
-    Timing timing = {0, 0, 0};
+    Timing timing = {0, 0, 0}, applied = {0, 0, 0}, wanted = {0, 0, 0};   // the game's, and what is set now if that differs
     unsigned groups[32];
     bool running = false;
     // totals since the scene was last empty, and for the current log window
-    unsigned triangles = 0, copied = 0, dynamicActors = 0, skippedShapes = 0, failed = 0;
+    unsigned triangles = 0, copied = 0, skippedShapes = 0, failed = 0;
+    unsigned moved = 0; double moveMs = 0, moveMax = 0;
     double cookMs = 0, waitMs = 0, waitMax = 0; double simulated = 0; unsigned steps = 0, notReady = 0; DWORD windowStart = 0;
 };
 static std::vector<std::unique_ptr<FxScene>> g_scenes;
@@ -175,6 +185,11 @@ public:
     // The bridge writes here; Publish copies into the game's own vertex-like buffer.
     unsigned count = 0, peak = 0; DWORD lastDetail = 0;
     std::vector<float> pos, vel, life, density, lastDensity; std::vector<unsigned> id;
+    // The flame changes when it touches something (see Age): there it burns out quickly instead of rolling on through the
+    // room. ownLife is 0 for all other fluids: they keep the game's own values.
+    float ownLife = 0, afterTouch = 0, ownerTime = 0, lift = 0;
+    struct Point { float x, y, z; }; std::vector<Point> touchedPos;          // only for the detailed log
+    std::vector<unsigned> touch; std::vector<float> touchedAt, lastLife;   // the last two by particle id
     float meanDensity = 0; Bounds bounds;
 
     Fluid(FxScene& s, const FluidDesc& desc) : userData(desc.userData), fx(s), d(desc) {
@@ -183,6 +198,42 @@ public:
         for (const EmitterDesc* e = desc.emBegin; e != desc.emEnd; ++e) emitters.push_back(new Emitter(*this, *e));
         d.emBegin = d.emEnd = d.emCap = nullptr;
         EmptyBounds();
+        const auto is = [](float a, float b) { return fabsf(a - b) < .01f * b; };
+        // The effect files only set how a fluid bounces and sticks on the level. On moving objects PhysX then uses .5 for
+        // both: water splashes back like rubber, and the flame returns at 10 m/s. So use the same values there.
+        d.dynamicRestitution = d.staticRestitution; d.dynamicAdhesion = d.staticAdhesion;
+        if (emitters.size() == 1 && is(d.restParticlesPerMeter, 25)) {
+            const float rate = emitters[0]->getRate(), life = emitters[0]->getParticleLifetime();
+            if (is(rate, 444) && is(life, 1.5f) && is(d.stiffness, 20)) {
+                // An unfinished effect: it leaves at 20 m/s and flies flat (its upward pull only cancels gravity), so its
+                // particles leave the jet that the released game shows and go on one by one for 30 m. That jet is made of
+                // small bodies with painted flames (StartFlameExplosion); measured: 10 m/s, no drag, 40 % of gravity. So the
+                // fluid flies the same way. At that speed the particles leave closer together than their rest distance and
+                // would push each other out of the stream, so they ignore each other.
+                Emitter& e = *emitters[0]; e.setFluidVelocityMagnitude(10); e.setRandomAngle(.06f);
+                d.simulationMethod = 2; lift = -4.1f;
+                ownLife = 1.5f; afterTouch = .4f; ownerTime = .08f;
+            }
+        }
+        if (ownLife > 0) { touch.resize(n); touchedAt.assign(n, -1); lastLife.assign(n, 0); touchedPos.resize(n); }
+    }
+    // 0..1 of a particle's visible life; past 1 it is gone but not yet removed.
+    float Age(unsigned i) const {
+        const float total = emitters.empty() ? 0 : emitters[0]->getParticleLifetime(); if (!(total > 0)) return 0;
+        const float t = total - life[i]; if (!(ownLife > 0) || id[i] >= touchedAt.size()) return t / total;
+        const float at = touchedAt[id[i]]; if (at < 0) return t / ownLife;
+        const float rest = afterTouch > 0 ? std::min(afterTouch, total - at) : total - at;
+        return at / ownLife + (1 - at / ownLife) * (t - at) / rest;
+    }
+    void Touches(unsigned n) {
+        const float total = emitters.empty() ? 0 : emitters[0]->getParticleLifetime();
+        for (unsigned i = 0; i < n; i++) {
+            const unsigned k = id[i]; if (k >= touchedAt.size()) continue;
+            if (life[i] > lastLife[k]) touchedAt[k] = -1;    // ids are used again for new particles
+            lastLife[k] = life[i]; const float t = total - life[i];
+            // It leaves right next to its wearer, so contact with a moving object counts only a little later.
+            if (touchedAt[k] < 0 && t < ownLife && ((touch[i] & 1) || ((touch[i] & 2) && t > ownerTime))) { touchedAt[k] = t; memcpy(&touchedPos[k], &pos[i * 3], 12); }
+        }
     }
     BrFluid Bridge() {
         BrFluid b;
@@ -190,10 +241,10 @@ public:
         b.collisionMethod = d.collisionMethod; b.flags = d.flags; b.collisionGroup = d.collisionGroup;
         b.restParticlesPerMeter = d.restParticlesPerMeter; b.restDensity = d.restDensity; b.kernelRadiusMultiplier = d.kernelRadiusMultiplier;
         b.motionLimitMultiplier = d.motionLimitMultiplier; b.stiffness = d.stiffness; b.viscosity = d.viscosity; b.damping = d.damping;
-        memcpy(b.externalAcceleration, d.externalAcceleration, 12);
+        memcpy(b.externalAcceleration, d.externalAcceleration, 12); b.externalAcceleration[1] += lift;
         b.staticRestitution = d.staticRestitution; b.staticAdhesion = d.staticAdhesion; b.dynamicRestitution = d.dynamicRestitution;
         b.dynamicAdhesion = d.dynamicAdhesion; b.collisionResponse = d.collisionResponse;
-        b.numParticles = &count; b.pos = pos.data(); b.vel = vel.data(); b.life = life.data(); b.density = density.data(); b.id = id.data();
+        b.numParticles = &count; b.pos = pos.data(); b.vel = vel.data(); b.life = life.data(); b.density = density.data(); b.id = id.data(); b.touch = touch.empty() ? nullptr : touch.data();
         return b;
     }
     std::vector<BrEmitter> BridgeEmitters() const { std::vector<BrEmitter> v; for (Emitter* e : emitters) v.push_back(e->Bridge()); return v; }
@@ -217,7 +268,7 @@ public:
     }
     void Publish() {
         const unsigned have = std::min(count, d.maxParticles); peak = std::max(peak, have);
-        FixDensity(have);
+        FixDensity(have); if (ownLife > 0) Touches(have);
         const ParticleData& w = d.write; unsigned out = 0; const unsigned room = w.maxParticles ? std::min(w.maxParticles, d.maxParticles) : d.maxParticles;
         Bounds b = {{FLT_MAX, FLT_MAX, FLT_MAX}, {-FLT_MAX, -FLT_MAX, -FLT_MAX}};
         auto at = [&](float* p, unsigned stride) { return (float*)((char*)p + out * stride); };
@@ -242,6 +293,16 @@ public:
             g_log("  %p: %u particles (%u given to the game), emitter %.1f %.1f %.1f %s rate %.0f, box %.1f %.1f %.1f .. %.1f %.1f %.1f, density %.0f/%.0f/%.0f", this, have, out,
                   e.x, e.y, e.z, emitters.empty() ? "none" : emitters[0]->getFlag(0x10) ? "on" : "off", emitters.empty() ? 0 : emitters[0]->getRate(),
                   bounds.min.x, bounds.min.y, bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z, have ? lo : 0, have ? sum / have : 0, hi);
+            if (ownLife > 0) {                                // how far the visible part gets after touching, and how much of that is back towards the nozzle
+                unsigned a = 0, t = 0; std::vector<float> away, back;
+                for (unsigned i = 0; i < have; i++) if (id[i] < touchedAt.size() && Age(i) < 1) {
+                    a++; if (touchedAt[id[i]] < 0) continue; t++;
+                    const Point& c = touchedPos[id[i]]; const float m[3] = {pos[i * 3] - c.x, pos[i * 3 + 1] - c.y, pos[i * 3 + 2] - c.z}, n[3] = {e.x - c.x, e.y - c.y, e.z - c.z};
+                    away.push_back(sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2])); back.push_back((m[0] * n[0] + m[1] * n[1] + m[2] * n[2]) / std::max(.01f, sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])));
+                }
+                std::sort(away.begin(), away.end()); std::sort(back.begin(), back.end());
+                if (t) g_log("    contact: %u visible, %u have touched something, moved since: half %.2f m, 90%% %.2f m, back: 90%% %.2f m, most %.2f m", a, t, away[t / 2], away[t * 9 / 10], back[t * 9 / 10], back[t - 1]);
+            }
             float l0 = FLT_MAX, l1 = 0; for (unsigned i = 0; i < have; i++) { l0 = std::min(l0, life[i]); l1 = std::max(l1, life[i]); }
             const ParticleData& w = d.write;
             g_log("    game buffers: pos %u vel %u life %u density %u (stride, 0 = not asked for), life %.2f..%.2f s", w.pos ? w.posStride : 0, w.vel ? w.velStride : 0, w.life ? w.lifeStride : 0, w.density ? w.densityStride : 0, have ? l0 : 0, l1);
@@ -314,10 +375,59 @@ static void CopyShape(FxScene& fx, const ActorDescView& actor, const char* sd, s
     if (s) { out.push_back(s); fx.triangles += (unsigned)t.size() / 3; } else fx.failed++;
 }
 
+// Characters are capsules, loose props are boxes and convex hulls. The game keeps kinematic copies of
+// them in its effects scene and moves those every step, so it is enough to follow them.
+static void CopyMover(FxScene& fx, const ActorDescView& a, void* actor) {
+    Mover m; memcpy(m.pose, a.pose, sizeof m.pose); unsigned at = 0;
+    for (const char* const* it = a.shapesBegin; it != a.shapesEnd; ++it, ++at) {
+        const char* sd = *it; if (!sd) continue;
+        const unsigned type = *(const unsigned*)(sd + 4), flags = *(const unsigned*)(sd + 0x38);
+        if ((flags & 7) || (flags & (1 << 10))) continue;      // trigger, or fluid collision disabled
+        BrShape s; memset(&s, 0, sizeof s); s.group = *(const unsigned short*)(sd + 0x3c);
+        memcpy(s.pose, sd + 8, sizeof s.pose); memcpy(s.dims, sd + 0x68, sizeof s.dims);
+        std::vector<Vec3> v; std::vector<unsigned> t;
+        if (type == ST_SPHERE) s.type = BR_SPHERE;
+        else if (type == ST_BOX) s.type = BR_BOX;
+        else if (type == ST_CAPSULE) s.type = BR_CAPSULE;
+        else if (type == ST_CONVEX && ReadMesh(*(void* const*)(sd + 0x68), v, t)) s.type = BR_CONVEX;
+        else { fx.skippedShapes++; continue; }
+        m.shapes.push_back(s); m.points.push_back(v); m.index.push_back(at);
+    }
+    if (!m.shapes.empty()) fx.movers[actor] = m;
+}
+
+static void SyncMovers(FxScene& fx) {
+    const double t0 = Ms(); unsigned made = 0;
+    for (auto& it : fx.movers) {
+        Mover& m = it.second; if (m.failed) continue;
+        float pose[12]; Call<void*>(it.first, Actor::GetGlobalPose, (void*)pose);
+        bool ok = true; for (float f : pose) ok &= Finite(f); if (!ok) continue;
+        if (!m.twin) {
+            void** live = Call<void**>(it.first, Actor::GetShapes); const unsigned n = Call<unsigned>(it.first, Actor::GetNbShapes);
+            for (size_t i = 0; i < m.shapes.size(); i++) {
+                if (live && m.index[i] < n) m.shapes[i].group = Call<unsigned short>(live[m.index[i]], Shape::GetGroup);
+                if (!m.points[i].empty()) { m.shapes[i].verts = &m.points[i][0].x; m.shapes[i].nv = (unsigned)m.points[i].size(); }
+            }
+            m.twin = Bridge_CreateMover(fx.twin, pose, m.shapes.data(), (unsigned)m.shapes.size());
+            if (!m.twin) { m.failed = true; fx.failed++; continue; }
+            memcpy(m.pose, pose, sizeof pose); std::vector<std::vector<Vec3>>().swap(m.points); made++; continue;
+        }
+        if (!memcmp(pose, m.pose, sizeof pose)) continue;
+        // A move becomes a velocity. A jump would sweep the object through everything in between, so place it instead.
+        const float x = pose[9] - m.pose[9], y = pose[10] - m.pose[10], z = pose[11] - m.pose[11];
+        Bridge_MoveMover(fx.twin, m.twin, pose, !fx.moversSynced || x * x + y * y + z * z > 4); fx.moved++;
+        memcpy(m.pose, pose, sizeof pose);
+    }
+    fx.moversSynced = true;
+    const double ms = Ms() - t0;
+    if (made) { if (g_verbose || made > 20) g_log("collision: %u moving objects added in %.0f ms (%u in total)", made, ms, (unsigned)fx.movers.size()); }
+    else { fx.moveMs += ms; fx.moveMax = std::max(fx.moveMax, ms); }
+}
+
 void Fluids_ActorCreated(void* scene, const void* desc, void* actor) {
     LOCK; FxScene* fx = Find(scene); if (!fx || !actor) return;
     const ActorDescView& a = *(const ActorDescView*)desc;
-    if (a.body) { fx->dynamicActors++; return; }
+    if (a.body) { CopyMover(*fx, a, actor); return; }
     const double t0 = Ms(); std::vector<void*> copies;
     for (const char* const* s = a.shapesBegin; s != a.shapesEnd; ++s) if (*s) CopyShape(*fx, a, *s, copies);
     if (!copies.empty()) { fx->copied++; fx->statics[actor] = copies; }
@@ -327,17 +437,19 @@ void Fluids_ActorCreated(void* scene, const void* desc, void* actor) {
 
 void Fluids_ActorReleased(void* scene, void* actor) {
     LOCK; FxScene* fx = Find(scene); if (!fx) return;
+    auto mv = fx->movers.find(actor);
+    if (mv != fx->movers.end()) { Bridge_ReleaseMover(fx->twin, mv->second.twin); fx->movers.erase(mv); return; }
     auto it = fx->statics.find(actor); if (it == fx->statics.end()) return;
     for (void* s : it->second) Bridge_ReleaseStatic(fx->twin, s);
     fx->statics.erase(it);
     if (fx->statics.empty()) {
         g_log("collision: level removed (%u actors, %u triangles were copied)", fx->copied, fx->triangles);
-        fx->triangles = fx->copied = fx->dynamicActors = fx->skippedShapes = fx->failed = 0; fx->cookMs = 0;
+        fx->triangles = fx->copied = fx->skippedShapes = fx->failed = 0; fx->cookMs = 0;
     }
 }
 
 // ---------------------------------------------------------------- scenes
-void Fluids_Init(BridgeLogFn log, int mode, float maxEdge, bool verbose) { g_log = log; g_mode = mode; g_maxEdge = maxEdge; g_verbose = verbose; }
+void Fluids_Init(BridgeLogFn log, int mode, float maxEdge, bool verbose, bool smooth) { g_log = log; g_mode = mode; g_maxEdge = maxEdge; g_verbose = verbose; g_smooth = smooth; }
 
 void Fluids_AttachScene(void* scene, const SceneDesc& desc) {
     LOCK; std::unique_ptr<FxScene> fx(new FxScene());
@@ -353,14 +465,29 @@ void Fluids_DetachScene(void* scene) {
     for (size_t i = 0; i < g_scenes.size(); i++) if (g_scenes[i]->scene == scene) {
         FxScene& fx = *g_scenes[i];
         for (Fluid* f : fx.fluids) { Sprites_FluidReleased(f); Bridge_ReleaseFluid(fx.twin, f->twin); delete f; }
+        for (auto& m : fx.movers) Bridge_ReleaseMover(fx.twin, m.second.twin);
         Bridge_Fetch(fx.twin); Bridge_ReleaseScene(fx.twin);
         g_scenes.erase(g_scenes.begin() + i); g_log("fluid: effects scene released"); return;
     }
 }
 
-static void SyncScene(FxScene& fx) {
+static void SyncScene(FxScene& fx, float dt = 0) {
     Timing t = {1 / 60.f, 8, 0}; unsigned* sub = nullptr;
     Call<void>(fx.scene, Scene::GetTiming, &t.maxTimestep, &t.maxIter, &t.method, sub);
+    if (g_smooth) {
+        if (memcmp(&t, &fx.applied, sizeof t)) {
+            if (memcmp(&t, &fx.timing, sizeof t)) g_log("fluid: the game's timestep is %.5f x%u, method %u", t.maxTimestep, t.maxIter, t.method);
+            fx.timing = t;
+        }
+        if (!(dt > 0) || !(fx.timing.maxTimestep > 0)) return;
+        // Equal steps that fill dt exactly, never longer than the game's own. With fixed steps of another length
+        // the scenes would skip a step on some frames and catch up on others, which looks like stutter.
+        const unsigned n = std::min(std::max(1u, (unsigned)ceilf(dt / fx.timing.maxTimestep * 0.999f)), std::max(1u, fx.timing.maxIter));
+        Timing want = {dt / n * 0.99999f, n, 0}; if (!memcmp(&want, &fx.wanted, sizeof want) && !memcmp(&t, &fx.applied, sizeof t)) return;
+        Call<void>(fx.scene, Scene::SetTiming, want.maxTimestep, want.maxIter, want.method);
+        Call<void>(fx.scene, Scene::GetTiming, &fx.applied.maxTimestep, &fx.applied.maxIter, &fx.applied.method, sub);
+        Bridge_SetTiming(fx.twin, want.maxTimestep, want.maxIter, want.method); fx.wanted = want; return;
+    }
     if (memcmp(&t, &fx.timing, sizeof t)) { fx.timing = t; Bridge_SetTiming(fx.twin, t.maxTimestep, t.maxIter, t.method); g_log("fluid: timestep %.5f x%u, method %u", t.maxTimestep, t.maxIter, t.method); }
 }
 static void SyncGroups(FxScene& fx) {
@@ -383,11 +510,17 @@ void* Fluids_Create(void* scene, const FluidDesc& desc) {
     if (g_mode == BRIDGE_GPU) { f->twin = Bridge_CreateFluid(fx->twin, b, em.data(), (unsigned)em.size(), true); f->gpu = f->twin != nullptr; if (!f->twin) g_log("fluid: GPU refused this fluid, using the CPU"); }
     if (!f->twin) f->twin = Bridge_CreateFluid(fx->twin, b, em.data(), (unsigned)em.size(), false);
     if (!f->twin) { g_log("fluid: could not be created"); return nullptr; }
-    if (fx->fluids.empty()) { fx->windowStart = GetTickCount(); fx->steps = fx->notReady = 0; fx->waitMs = fx->waitMax = fx->simulated = 0; }
+    if (fx->fluids.empty()) { fx->windowStart = GetTickCount(); fx->steps = fx->notReady = 0; fx->waitMs = fx->waitMax = fx->simulated = fx->moveMs = fx->moveMax = 0; fx->moved = 0; }
     fx->fluids.push_back(f.get());
     g_log("fluid: %p on the %s, max %u, spacing %.3f m, kernel x%.2f, method %u, rate %.0f, life %.1f s (%.1f ms) | collision: %u actors, %u triangles, %.0f ms to copy, %u shapes skipped, %u failed, %u moving",
-          f.get(), f->gpu ? "GPU" : "CPU", desc.maxParticles, 1 / desc.restParticlesPerMeter, desc.kernelRadiusMultiplier, desc.simulationMethod,
-          em.empty() ? 0 : em[0].rate, em.empty() ? 0 : em[0].lifetime, Ms() - t0, fx->copied, fx->triangles, fx->cookMs, fx->skippedShapes, fx->failed, fx->dynamicActors);
+          f.get(), f->gpu ? "GPU" : "CPU", desc.maxParticles, 1 / desc.restParticlesPerMeter, desc.kernelRadiusMultiplier, f->d.simulationMethod,
+          em.empty() ? 0 : em[0].rate, em.empty() ? 0 : em[0].lifetime, Ms() - t0, fx->copied, fx->triangles, fx->cookMs, fx->skippedShapes, fx->failed, (unsigned)fx->movers.size());
+    if (g_verbose) {
+        g_log("  %p: stiffness %.2f, viscosity %.2f, damping %.2f, density %.0f, motion limit x%.1f, packet x%u, acceleration %.2f %.2f %.2f, static %.2f/%.2f, dynamic %.2f/%.2f, collision %u, flags %x", f.get(), desc.stiffness, desc.viscosity, desc.damping,
+              desc.restDensity, desc.motionLimitMultiplier, desc.packetSizeMultiplier, desc.externalAcceleration[0], desc.externalAcceleration[1], desc.externalAcceleration[2], desc.staticRestitution, desc.staticAdhesion, desc.dynamicRestitution, desc.dynamicAdhesion, desc.collisionMethod, desc.flags);
+        for (const EmitterDesc* e = desc.emBegin; e != desc.emEnd; ++e)
+            g_log("  %p: emitter type %u, shape %u, %.2f x %.2f, random %.2f %.2f %.2f, angle %.2f, velocity %.2f, flags %x", f.get(), e->type, e->shape, e->dimX, e->dimY, e->randomPos[0], e->randomPos[1], e->randomPos[2], e->randomAngle, e->velocity, e->flags);
+    }
     return f.release();
 }
 
@@ -409,10 +542,12 @@ bool Fluids_List(void* scene, void*** list, unsigned* count) {
 }
 
 void Fluids_Simulate(void* scene, float dt) {
-    LOCK; FxScene* fx = Find(scene); if (!fx || fx->fluids.empty() || !(dt > 0) || !Finite(dt)) return;
+    LOCK; FxScene* fx = Find(scene); if (!fx || !(dt > 0) || !Finite(dt)) return;
+    if (fx->fluids.empty()) { fx->moversSynced = false; if (g_smooth) { if (fx->running) { Bridge_Fetch(fx->twin); fx->running = false; } SyncScene(*fx, dt); } return; }
     if (fx->running) { Bridge_Fetch(fx->twin); fx->running = false; }
-    SyncScene(*fx);
+    SyncScene(*fx, dt);
     for (Fluid* f : fx->fluids) { std::vector<BrEmitter> em = f->BridgeEmitters(); Bridge_SyncFluid(f->twin, f->Bridge(), em.data(), (unsigned)em.size()); }
+    SyncMovers(*fx);
     Bridge_Simulate(fx->twin, dt); fx->running = true; fx->simulated += dt;
 }
 
@@ -426,9 +561,9 @@ bool Fluids_Fetch(void* scene, bool block) {
     if (now - fx->windowStart > 10000) {
         unsigned n = 0; for (Fluid* f : fx->fluids) n += f->count;
         MEMORYSTATUSEX m; m.dwLength = sizeof m; GlobalMemoryStatusEx(&m);
-        g_log("fluid: %u fluids, %u particles | %u steps, %.1f s simulated in %.1f s, wait avg %.2f ms max %.2f, not ready %u | address space free %u of %u MB", (unsigned)fx->fluids.size(), n,
-              fx->steps, fx->simulated, (now - fx->windowStart) / 1000.0, fx->waitMs / fx->steps, fx->waitMax, fx->notReady, (unsigned)(m.ullAvailVirtual >> 20), (unsigned)(m.ullTotalVirtual >> 20));
-        fx->windowStart = now; fx->steps = fx->notReady = 0; fx->waitMs = fx->waitMax = fx->simulated = 0;
+        g_log("fluid: %u fluids, %u particles | %u frames, %u steps, %.1f s simulated in %.1f s, wait avg %.2f ms max %.2f, not ready %u | %u moving objects, %.1f moved per step, %.2f ms max %.2f | address space free %u of %u MB", (unsigned)fx->fluids.size(), n, Rate_Frames(),
+              fx->steps, fx->simulated, (now - fx->windowStart) / 1000.0, fx->waitMs / fx->steps, fx->waitMax, fx->notReady, (unsigned)fx->movers.size(), (double)fx->moved / fx->steps, fx->moveMs / fx->steps, fx->moveMax, (unsigned)(m.ullAvailVirtual >> 20), (unsigned)(m.ullTotalVirtual >> 20));
+        fx->windowStart = now; fx->steps = fx->notReady = 0; fx->waitMs = fx->waitMax = fx->simulated = fx->moveMs = fx->moveMax = 0; fx->moved = 0;
     }
     return true;
 }
@@ -446,11 +581,10 @@ bool Fluids_EmitterPose(void* fluid, float pose[12], bool set) {
 bool Fluids_Particles(void* fluid, std::vector<FluidParticle>& out) {
     LOCK; out.clear();
     for (auto& fx : g_scenes) for (Fluid* f : fx->fluids) if (f == fluid) {
-        const float life = f->emitters.empty() ? 0 : f->emitters[0]->getParticleLifetime();
         const unsigned n = std::min(f->count, f->d.maxParticles); out.reserve(n);
         for (unsigned i = 0; i < n; i++) {
             const float* p = &f->pos[i * 3]; if (!Finite(p[0]) || !Finite(p[1]) || !Finite(p[2])) continue;
-            out.push_back({{p[0], p[1], p[2]}, life > 0 ? 1 - f->life[i] / life : 0, 0, f->id[i]});
+            const float age = f->Age(i); if (age <= 1) out.push_back({{p[0], p[1], p[2]}, age, 0, f->id[i], {f->vel[i * 3], f->vel[i * 3 + 1], f->vel[i * 3 + 2]}});
         }
         return true;
     }

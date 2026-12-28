@@ -76,9 +76,10 @@ static_assert(offsetof(FluidDesc, flags) == 0xb8, "");
 static_assert(sizeof(FluidDesc) == 0xd8, "");
 
 // The start of NxActorDesc (game.exe 0x4236d0..0x4239f4 reads body, density and the shape list).
-struct ActorDescView { float pose[12]; const void* body; float density; unsigned flags, group; void* userData; const char* name; unsigned unknown48[2];
+struct ActorDescView { float pose[12]; const void* body; float density; unsigned flags, group;
+                       unsigned simType; /* 0x40: 0 software, 1 hardware */ void* unknown44; unsigned unknown48[2];
                        const char* const* shapesBegin; const char* const* shapesEnd; };
-static_assert(offsetof(ActorDescView, body) == 0x30, "");
+static_assert(offsetof(ActorDescView, body) == 0x30 && offsetof(ActorDescView, simType) == 0x40, "");
 static_assert(offsetof(ActorDescView, shapesBegin) == 0x50, "");
 
 // ---- vtable calls
@@ -89,10 +90,10 @@ template <class R, class... A> inline R Call(const void* o, int slot, A... a) {
 
 namespace Sdk { enum { SetParameter = 2, GetParameter = 3, CreateScene = 4, ReleaseScene = 5, CreateTriangleMesh = 8, CreateConvexMesh = 15,
                        GetHWVersion = 23, GetFoundation = 24 }; }
-namespace Scene { enum { SetGravity = 4, GetGravity = 5, CreateActor = 6, ReleaseActor = 7, SetGroupCollisionFlag = 20, GetGroupCollisionFlag = 21,
+namespace Scene { enum { SetGravity = 4, GetGravity = 5, CreateActor = 6, ReleaseActor = 7, CreateJoint = 8, SetGroupCollisionFlag = 20, GetGroupCollisionFlag = 21,
                          GetNbActors = 28, GetActors = 29, SetTiming = 47, GetTiming = 48, CreateFluid = 80, ReleaseFluid = 81, GetNbFluids = 82, GetFluids = 83,
                          CreateCloth = 88, ReleaseCloth = 89, FlushStream = 92, Simulate = 93, CheckResults = 94, FetchResults = 95 }; }
-namespace Actor { enum { GetGlobalPose = 9, GetNbShapes = 19, GetShapes = 20, IsDynamic = 26 }; }
+namespace Actor { enum { SetGlobalPose = 5, GetGlobalPose = 9, GetNbShapes = 19, GetShapes = 20, IsDynamic = 26 }; }
 namespace Shape { enum { GetGroup = 3, GetFlag = 6, GetLocalPose = 10, GetType = 23 }; }
 enum { ST_PLANE, ST_SPHERE, ST_BOX, ST_CAPSULE, ST_WHEEL, ST_CONVEX, ST_MESH };
 }

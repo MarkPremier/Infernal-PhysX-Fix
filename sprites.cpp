@@ -13,13 +13,13 @@ static BridgeLogFn g_log;
 // ---------------------------------------------------------------- looks
 // Copied from the "Look" and "Color_and_size" settings that are still in the game's own templates.
 struct Key { float time, size, color[4]; };                       // time 0..1 of the particle's life
-struct Look { const char* id /* the template's internal name */; const char* name; const char* texture; int blend, tiles; bool alphaWrite; float aspect; int keys; Key key[4]; };
+struct Look { const char* id /* the template's internal name */; const char* name; const char* texture; int blend, tiles; bool alphaWrite, along /* its flight */; float aspect; int keys; Key key[4]; };
 static const Look g_looks[] = {
-    {"Test-Fluid:2", "Fluid-Flame", "sfx\\Fire_Torch_07_A.tga", 2, 2, true, .34f, 4,
+    {"Test-Fluid:2", "Fluid-Flame", "sfx\\Fire_Torch_07_A.tga", 2, 2, true, true, .34f, 4,
         {{0, 1, {.478f, .478f, .478f, 0}}, {.1f, 5, {.514f, .514f, .514f, .475f}}, {.77f, 9, {.514f, .514f, .514f, .475f}}, {1, 9, {.404f, .404f, .404f, 0}}}},
-    {"Test-Fluid:6", "Fluid-JetPack-Smoke", "sfx\\Explosion_05_Wall_D2.tga", 4, 2, true, .34f, 4,
+    {"Test-Fluid:6", "Fluid-JetPack-Smoke", "sfx\\Explosion_05_Wall_D2.tga", 4, 2, true, false, .34f, 4,
         {{0, 0, {.290f, .290f, .290f, 0}}, {.21f, 7, {.584f, .584f, .584f, .173f}}, {.47f, 14, {.620f, .620f, .620f, .435f}}, {1, 17, {0, 0, 0, 0}}}},
-    {"Test-Fluid:5", "Fluid_Tubes_02_PION", "Particles\\Particle_DYM_04_ALFA.tga", 4, 1, false, 1, 3,
+    {"Test-Fluid:5", "Fluid_Tubes_02_PION", "Particles\\Particle_DYM_04_ALFA.tga", 4, 1, false, false, 1, 3,
         {{0, 14, {.918f, .882f, .808f, .435f}}, {.2f, 17, {.769f, .706f, .592f, .388f}}, {1, 14, {.224f, .184f, .133f, 0}}}},
 };
 
@@ -118,9 +118,15 @@ static void Draw(const char* object, void* fluid, State& s, float fade) {
             const unsigned color = Byte(c[3]) << 24 | Byte(c[0]) << 16 | Byte(c[1]) << 8 | Byte(c[2]);
             const unsigned tile = (p.id * 2654435761u >> 16) % (look.tiles * look.tiles); const float d = 1.f / look.tiles;
             const float u = (tile % look.tiles) * d, v = (tile / look.tiles) * d;
+            // Along the flight they join into one jet. Upright ones look like a row of separate candles.
+            float across[3] = {right[0], right[1], right[2]}, along[3] = {up[0], up[1], up[2]};
+            if (look.along) {
+                const float x = p.vel[0] * right[0] + p.vel[1] * right[1] + p.vel[2] * right[2], y = p.vel[0] * up[0] + p.vel[1] * up[1] + p.vel[2] * up[2], l = sqrtf(x * x + y * y);
+                if (l > .01f) for (int j = 0; j < 3; j++) { along[j] = (right[j] * x + up[j] * y) / l; across[j] = (right[j] * y - up[j] * x) / l; }
+            }
             float q[4][3];
             for (int j = 0; j < 3; j++) {
-                const float o = p.pos[j] * 10, x = right[j] * w, y = up[j] * h;
+                const float o = p.pos[j] * 10, x = across[j] * w, y = along[j] * h;
                 q[0][j] = o - x + y; q[1][j] = o + x + y; q[2][j] = o + x - y; q[3][j] = o - x - y;
             }
             Vertex(q[0], color, u, v); Vertex(q[1], color, u + d, v); Vertex(q[2], color, u + d, v + d); Vertex(q[3], color, u, v + d);
@@ -163,7 +169,8 @@ static void __fastcall h_render(char* object, void* edx, int pass, int mode) {
 // something that moves, so their emitters are carried along with the game object every frame.
 struct Follow { float rot[9], pos[3]; };                          // emitter relative to its object
 static std::map<void*, Follow> g_follow;
-static const char* const kFollow[] = {"Test-Fluid:2", "Test-Fluid:6"};
+static const char kFlame[] = "Test-Fluid:2";
+static const char* const kFollow[] = {kFlame, "Test-Fluid:6"};
 typedef void* (__thiscall* CreateFn)(char*, const char* tmpl, const float* world);
 typedef void  (__thiscall* UpdateFn)(char*);
 static const CreateFn o_create = (CreateFn)0x7b0e20;
@@ -179,6 +186,12 @@ static void* __fastcall h_create(char* impl, void*, const char* tmpl, const floa
     for (int a = 0; a < 3; a++) {
         f.pos[a] = d[0] * world[a * 4] + d[1] * world[a * 4 + 1] + d[2] * world[a * 4 + 2];
         for (int c = 0; c < 3; c++) f.rot[a * 3 + c] = world[a * 4] * e[c] + world[a * 4 + 1] * e[3 + c] + world[a * 4 + 2] * e[6 + c];
+    }
+    // The game's leftover aiming code turns the flame's own z axis towards the shooter, and the fluid leaves
+    // along z. So turn the nozzle half a circle around y, or the flame goes straight back into the player.
+    if (!strcmp(tmpl + 0x10, kFlame)) {
+        for (int a = 0; a < 3; a++) { f.rot[a * 3] = -f.rot[a * 3]; f.rot[a * 3 + 2] = -f.rot[a * 3 + 2]; e[a * 3] = -e[a * 3]; e[a * 3 + 2] = -e[a * 3 + 2]; }
+        Fluids_EmitterPose(fluid, e, true);       // the first puff leaves before the first update
     }
     g_follow[fluid] = f;
     return result;

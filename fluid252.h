@@ -7,7 +7,7 @@
 
 struct Timing { float maxTimestep; unsigned maxIter, method; };
 
-void  Fluids_Init(BridgeLogFn log, int mode /* BRIDGE_* */, float maxEdge, bool verbose);
+void  Fluids_Init(BridgeLogFn log, int mode /* BRIDGE_* */, float maxEdge, bool verbose, bool smooth);
 void  Fluids_AttachScene(void* scene, const px252::SceneDesc& desc);
 bool  Fluids_IsScene(void* scene);
 void  Fluids_DetachScene(void* scene);            // scene released: drop everything in it
@@ -19,6 +19,6 @@ bool  Fluids_List(void* scene, void*** list, unsigned* count);
 void  Fluids_Simulate(void* scene, float dt);
 bool  Fluids_Fetch(void* scene, bool block);      // false: still running
 
-struct FluidParticle { float pos[3], age /* 0..1 of its life */, depth; unsigned id; };
+struct FluidParticle { float pos[3], age /* 0..1 of its life */, depth; unsigned id; float vel[3]; };
 bool  Fluids_EmitterPose(void* fluid, float pose[12], bool set);       // first emitter: 3x3 rows, then the position
 bool  Fluids_Particles(void* fluid, std::vector<FluidParticle>& out);  // false: not one of ours

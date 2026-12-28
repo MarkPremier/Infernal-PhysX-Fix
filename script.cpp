@@ -11,7 +11,7 @@
 static BridgeLogFn g_log;
 
 static const char g_lua[] = R"LUA(
-if not (FlamethrowerWeaponObject and CFlameFluidObject and CDiaboliqueNPCObject) then return end
+if not (FlamethrowerWeaponObject and CFlameFluidObject and CDiaboliqueNPCObject and CHWGlassObject) then return end
 local ready = {}
 
 function ready.Flame(weapon, flame)
@@ -80,10 +80,28 @@ function CDiaboliqueNPCObject:JetpackFlying_DeleteJetpackData(...)
   return deleteData(self, ...)
 end
 
+-- The restaurant's water starts so high that some of it hangs on the frame above (see water.cpp).
+local explode = CHWGlassObject.Explode
+function CHWGlassObject:Explode(...)
+  if self.AgeiaFluidSplashEffect == "Woda_restaurant_01" then self.AgeiaFluidSplashPosition = CVector3:instance(0, 24, 0) end
+  return explode(self, ...)
+end
+
 local fluidInit = CFluidObject.OnInit   -- ends by switching the fluid off
 function CFluidObject:OnInit(...)
   fluidInit(self, ...)
-  if self:GetTemplateID() == gTemplateManager:FindTemplateByFileName("Fluid_Tubes_02_PION") then self:Activate() end
+  local id = self:GetTemplateID()
+  if id == gTemplateManager:FindTemplateByFileName("Fluid_Tubes_02_PION") then self:Activate() end
+  -- The restaurant's water columns also play a painted splash of 999 big white sprites a second, made for PCs without
+  -- the card. It hides the real water, so only a little spray is kept. The columns load their water with the level.
+  if not ready.spray and id == gTemplateManager:FindTemplateByFileName("Woda_restaurant_01") then
+    ready.spray = true
+    local splash = gObjectManager:CreateObject("Splash_Water_02_Restaurant", nil, self:LocalToGlobalCoordinates3())
+    if splash then
+      splash:SetTemplateAttribute("Spawning_rate", "150")
+      splash:DeleteMe()
+    end
+  end
 end
 )LUA";
 

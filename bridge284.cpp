@@ -18,10 +18,12 @@ typedef HMODULE (__cdecl* GetUpdatedModuleFn)(const char* dll, const char* guid)
 typedef NxPhysicsSDK* (__cdecl* CreateSdkFn)(NxU32, NxUserAllocator*, NxUserOutputStream*, const NxPhysicsSDKDesc&, NxSDKCreateError*);
 typedef bool (__cdecl* CookInitFn)(NxUserAllocator*, NxUserOutputStream*);
 typedef bool (__cdecl* CookTriFn)(const NxTriangleMeshDesc&, NxStream&);
+typedef bool (__cdecl* CookConvexFn)(const NxConvexMeshDesc&, NxStream&);
 
 static BridgeLogFn g_log;
 static NxPhysicsSDK* g_sdk;
 static CookTriFn g_cookTri;
+static CookConvexFn g_cookConvex;
 static int g_mode = -1;
 
 // Passes PhysX messages to the log, each different text at most three times.
@@ -108,7 +110,8 @@ int Bridge_Init(BridgeLogFn log, bool allowGpu) {
     HMODULE cooking = LoadLibraryExA(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     CookInitFn init = cooking ? (CookInitFn)GetProcAddress(cooking, "NxInitCooking") : nullptr;
     g_cookTri = cooking ? (CookTriFn)GetProcAddress(cooking, "NxCookTriangleMesh") : nullptr;
-    if (!init || !g_cookTri || !init(nullptr, &g_out)) { log("bridge: %s is missing or unusable", path); return g_mode; }
+    g_cookConvex = cooking ? (CookConvexFn)GetProcAddress(cooking, "NxCookConvexMesh") : nullptr;
+    if (!init || !g_cookTri || !g_cookConvex || !init(nullptr, &g_out)) { log("bridge: %s is missing or unusable", path); return g_mode; }
 
     g_mode = gpu ? BRIDGE_GPU : BRIDGE_CPU;
     return g_mode;
@@ -150,6 +153,44 @@ void Bridge_ReleaseStatic(void* p, void* actor) {
     if (mesh) g_sdk->releaseTriangleMesh(*mesh);
 }
 
+// ---------------------------------------------------------------- moving objects
+struct TwinMover { NxActor* a; std::vector<NxConvexMesh*> meshes; };
+
+void* Bridge_CreateMover(void* p, const float* pose, const BrShape* sh, unsigned n) {
+    TwinScene* t = (TwinScene*)p; Wait(t);
+    std::vector<NxSphereShapeDesc> sph(n); std::vector<NxBoxShapeDesc> box(n); std::vector<NxCapsuleShapeDesc> cap(n); std::vector<NxConvexShapeDesc> cvx(n);
+    TwinMover* m = new TwinMover(); NxActorDesc ad; NxBodyDesc body;
+    for (unsigned i = 0; i < n; i++) {
+        const BrShape& s = sh[i]; NxShapeDesc* d = nullptr;
+        if (s.type == BR_SPHERE) { sph[i].radius = s.dims[0]; d = &sph[i]; }
+        else if (s.type == BR_BOX) { box[i].dimensions = V(s.dims); d = &box[i]; }
+        else if (s.type == BR_CAPSULE) { cap[i].radius = s.dims[0]; cap[i].height = s.dims[1]; d = &cap[i]; }
+        else if (s.type == BR_CONVEX) {
+            NxConvexMeshDesc cd; cd.numVertices = s.nv; cd.points = s.verts; cd.pointStrideBytes = 12; cd.flags = NX_CF_COMPUTE_CONVEX;
+            MemStream stream; NxConvexMesh* mesh = g_cookConvex(cd, stream) ? g_sdk->createConvexMesh(stream) : nullptr;
+            if (mesh) { m->meshes.push_back(mesh); cvx[i].meshData = mesh; d = &cvx[i]; }
+        }
+        if (!d) continue;
+        d->localPose = Pose(s.pose); d->group = (NxCollisionGroup)s.group; ad.shapes.pushBack(d);
+    }
+    body.flags |= NX_BF_KINEMATIC; body.mass = 1; body.massSpaceInertia = NxVec3(1, 1, 1);
+    ad.body = &body; ad.density = 0; ad.globalPose = Pose(pose);
+    m->a = ad.shapes.size() ? t->s->createActor(ad) : nullptr;
+    if (m->a) return m;
+    for (NxConvexMesh* x : m->meshes) g_sdk->releaseConvexMesh(*x);
+    delete m; return nullptr;
+}
+void Bridge_MoveMover(void* p, void* mover, const float* pose, bool teleport) {
+    Wait((TwinScene*)p); NxActor* a = ((TwinMover*)mover)->a;
+    if (teleport) a->setGlobalPose(Pose(pose)); else a->moveGlobalPose(Pose(pose));
+}
+void Bridge_ReleaseMover(void* p, void* mover) {
+    TwinScene* t = (TwinScene*)p; TwinMover* m = (TwinMover*)mover; if (!m) return; Wait(t);
+    t->s->releaseActor(*m->a);
+    for (NxConvexMesh* x : m->meshes) g_sdk->releaseConvexMesh(*x);
+    delete m;
+}
+
 // ---------------------------------------------------------------- fluids
 static void EmitterDesc(NxFluidEmitterDesc& d, const BrEmitter& e) {
     d.relPose = Pose(e.pose); d.frameShape = nullptr;
@@ -178,7 +219,7 @@ void* Bridge_CreateFluid(void* p, const BrFluid& f, const BrEmitter* e, unsigned
     w.numParticlesPtr = f.numParticles;
     w.bufferPos = f.pos; w.bufferPosByteStride = 12; w.bufferVel = f.vel; w.bufferVelByteStride = 12;
     w.bufferLife = f.life; w.bufferLifeByteStride = 4; w.bufferDensity = f.density; w.bufferDensityByteStride = 4;
-    w.bufferId = f.id; w.bufferIdByteStride = 4;
+    w.bufferId = f.id; w.bufferIdByteStride = 4; if (f.touch) { w.bufferFlag = f.touch; w.bufferFlagByteStride = 4; }
     for (unsigned i = 0; i < ne; i++) { NxFluidEmitterDesc ed; EmitterDesc(ed, e[i]); d.emitters.pushBack(ed); }
     if (NxU32 code = d.checkValid()) {
         g_log("bridge: fluid settings rejected by 2.8.4 (check %u, write data %u)", code, w.checkValid());

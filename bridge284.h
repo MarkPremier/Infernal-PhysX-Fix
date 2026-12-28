@@ -10,7 +10,7 @@ struct BrFluid {
     float stiffness, viscosity, damping, externalAcceleration[3];
     float staticRestitution, staticAdhesion, dynamicRestitution, dynamicAdhesion, collisionResponse;
     // Output buffers owned by the caller: tightly packed, maxParticles entries each.
-    unsigned* numParticles; float* pos; float* vel; float* life; float* density; unsigned* id;
+    unsigned* numParticles; float* pos; float* vel; float* life; float* density; unsigned* id; unsigned* touch;   // touch: bit 0 = a wall or floor, bit 1 = a moving object
 };
 
 struct BrEmitter {
@@ -31,6 +31,18 @@ void  Bridge_SetGravity(void* scene, const float* gravity);
 // Static collision: one triangle mesh, already in world space.
 void* Bridge_CreateStatic(void* scene, const float* verts, unsigned nv, const unsigned* tris, unsigned nt, unsigned group);
 void  Bridge_ReleaseStatic(void* scene, void* actor);
+
+// A moving object: a kinematic copy that follows the game's one.
+enum { BR_SPHERE = 1, BR_BOX, BR_CAPSULE, BR_CONVEX };
+struct BrShape {
+    unsigned type, group;
+    float pose[12];      // in the actor
+    float dims[3];       // sphere: radius | box: half extents | capsule: radius, height
+    const float* verts; unsigned nv;    // convex: points
+};
+void* Bridge_CreateMover(void* scene, const float* pose, const BrShape* shapes, unsigned n);
+void  Bridge_MoveMover(void* scene, void* mover, const float* pose, bool teleport);
+void  Bridge_ReleaseMover(void* scene, void* mover);
 
 void* Bridge_CreateFluid(void* scene, const BrFluid& f, const BrEmitter* e, unsigned ne, bool gpu);
 void  Bridge_SyncFluid(void* fluid, const BrFluid& f, const BrEmitter* e, unsigned ne);

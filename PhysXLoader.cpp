@@ -64,10 +64,14 @@ static int Mode() {
     bool gpu = _stricmp(want, "cpu") != 0;
     if (gpu && !LargeAddressAware()) { Log("mode: the game is limited to 2 GB, so the GPU is not used (run Install.cmd to set the 4 GB flag)"); gpu = false; }
     g_mode = Bridge_Init(Log, gpu);
+    char most[16]; GetPrivateProfileStringA("PhysX", "Rate", "120", most, sizeof most, ini);
+    GetEnvironmentVariableA("INFERNAL_PHYSX_RATE", most, sizeof most); const int rate = atoi(most);
     float maxEdge = (float)atof(edge); if (!(maxEdge >= 1)) maxEdge = 32;
-    Fluids_Init(Log, g_mode, maxEdge, GetPrivateProfileIntA("PhysX", "Log", 1, ini) >= 2 || GetEnvironmentVariableA("INFERNAL_PHYSX_VERBOSE", nullptr, 0));
+    Fluids_Init(Log, g_mode, maxEdge, GetPrivateProfileIntA("PhysX", "Log", 1, ini) >= 2 || GetEnvironmentVariableA("INFERNAL_PHYSX_VERBOSE", nullptr, 0), rate > 0);
     Log("mode: %s (asked for %s), triangles split to %.2f m", g_mode == BRIDGE_GPU ? "GPU" : g_mode == BRIDGE_CPU ? "CPU" : "none, effects stay off", want, maxEdge);
     if (g_mode != BRIDGE_NONE && Sprites_Init(Log)) Script_Init(Log);
+    if (g_mode != BRIDGE_NONE && rate > 0) Rate_Init(Log, rate);
+    if (g_mode != BRIDGE_NONE) Water_Init(Log);
     return g_mode;
 }
 
@@ -79,8 +83,20 @@ static bool Patch(void** vt, int slot, void* hook, void** original) {
 }
 #define HOOK(ret, name, ...) static ret (__fastcall* o_##name)(void*, void*, ##__VA_ARGS__); static ret __fastcall h_##name
 
+// PhysX 2.5.2 refuses without a word, and the game carries on as if nothing happened. So say it here.
+static void* Checked(void* made, void* scene, const char* what, unsigned a, unsigned b) {
+    static LONG said; if (!made && InterlockedIncrement(&said) <= 40) Log("refused: %s in the %s scene (%x, %x)", what, Fluids_IsScene(scene) ? "effects" : "main", a, b);
+    return made;
+}
+HOOK(void*, createJoint, const unsigned*)(void* self, void* edx, const unsigned* d) { return Checked(o_createJoint(self, edx, d), self, "joint", d ? d[1] : 0, d ? d[2] : 0); }
+HOOK(void*, createCloth, const unsigned*)(void* self, void* edx, const unsigned* d) { return Checked(o_createCloth(self, edx, d), self, "cloth", d ? d[0] : 0, 0); }
 HOOK(void*, createActor, const void*)(void* self, void* edx, const void* d) {
-    void* a = o_createActor(self, edx, d); if (a) Fluids_ActorCreated(self, d, a); return a;
+    if (!d || !Fluids_IsScene(self)) return Checked(o_createActor(self, edx, d), self, "actor", d ? ((ActorDescView*)d)->simType : 0, d ? ((ActorDescView*)d)->flags : 0);
+    // The game asks for its loose effect pieces (splinters, shards) on the card, 0x4240bd. Without one PhysX refuses
+    // them, and the game then shows the pieces hanging still in the air.
+    unsigned& type = ((ActorDescView*)d)->simType; const unsigned asked = type; type = 0;
+    void* a = o_createActor(self, edx, d); type = asked; Checked(a, self, "actor", asked, ((ActorDescView*)d)->flags);
+    if (a) Fluids_ActorCreated(self, d, a); return a;
 }
 HOOK(void, releaseActor, void*)(void* self, void* edx, void* a) { Fluids_ActorReleased(self, a); o_releaseActor(self, edx, a); }
 HOOK(void*, createFluid, const FluidDesc*)(void* self, void* edx, const FluidDesc* d) {
@@ -100,6 +116,8 @@ static void PatchScene(void* scene) {
     void** vt = *(void***)scene;
     Patch(vt, Scene::ReleaseActor, (void*)h_releaseActor, (void**)&o_releaseActor);
     Patch(vt, Scene::CreateActor, (void*)h_createActor, (void**)&o_createActor);
+    Patch(vt, Scene::CreateJoint, (void*)h_createJoint, (void**)&o_createJoint);
+    Patch(vt, Scene::CreateCloth, (void*)h_createCloth, (void**)&o_createCloth);
     Patch(vt, Scene::ReleaseFluid, (void*)h_releaseFluid, (void**)&o_releaseFluid);
     Patch(vt, Scene::CreateFluid, (void*)h_createFluid, (void**)&o_createFluid);
     Patch(vt, Scene::GetNbFluids, (void*)h_getNbFluids, (void**)&o_getNbFluids);

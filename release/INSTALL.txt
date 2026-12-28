@@ -1,4 +1,4 @@
-Infernal PhysX Fix v1.0.0
+Infernal PhysX Fix v1.1.0
 =========================
 
 Re-enables the AGEIA PhysX card effects in Infernal (2007) without a PhysX
