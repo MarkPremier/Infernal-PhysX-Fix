@@ -1,0 +1,39 @@
+Infernal PhysX Fix v1.0.0
+=========================
+
+Re-enables the AGEIA PhysX card effects in Infernal (2007) without a PhysX
+card, and adds three effects that never showed in the released game: a fluid
+flame on flamethrowers, jetpack smoke, and steam in the Tubes level.
+
+NEEDS
+-----
+* NVIDIA PhysX Legacy System Software (free download from NVIDIA).
+* The AGEIA 2.5.2 runtime that the game installs.
+* For GPU fluids: a GeForce with 32-bit GPU PhysX (RTX 40 series or older).
+  Otherwise the fluids run on the CPU.
+
+INSTALL
+-------
+1. Extract the zip and keep its folder. Do not copy PhysXLoader.dll over the
+   game's file by hand: the installer has to back that file up first.
+2. Close the game.
+3. Either put the extracted folder inside Infernal's "game" folder and
+   double-click Install.cmd, or run:
+     Install.cmd "X:\path\to\Infernal\game"
+
+It keeps the originals as PhysXLoader_original.dll and
+game.exe.physxfix-backup. game.exe only gets the flag that lets it use 4 GB,
+which GPU mode needs. If the game is in Program Files, run it as
+administrator.
+
+UNINSTALL
+---------
+Run Uninstall.cmd the same way. It puts the original files back.
+
+SETTINGS AND PROBLEMS
+---------------------
+InfernalPhysX.ini in the game folder has the settings, each explained.
+Mode=off turns the fix off without uninstalling it.
+InfernalPhysX.log in the same folder shows whether the GPU or the CPU is used.
+
+Source and details: https://github.com/MarkPremier/Infernal-PhysX-Fix

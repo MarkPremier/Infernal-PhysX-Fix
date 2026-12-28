@@ -1,0 +1,11 @@
+LIBRARY PhysXLoader
+EXPORTS
+    NxCreatePhysicsSDK=Fix_NxCreatePhysicsSDK
+    NxCreatePhysicsSDKWithID=Fix_NxCreatePhysicsSDKWithID
+    NxGetCookingLib=Fix_NxGetCookingLib
+    NxGetCookingLibWithID=Fix_NxGetCookingLibWithID
+    NxGetFoundationSDK=Fix_NxGetFoundationSDK
+    NxGetPhysicsSDK=Fix_NxGetPhysicsSDK
+    NxGetPhysicsSDKAllocator=Fix_NxGetPhysicsSDKAllocator
+    NxGetUtilLib=Fix_NxGetUtilLib
+    NxReleasePhysicsSDK=Fix_NxReleasePhysicsSDK

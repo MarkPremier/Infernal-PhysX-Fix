@@ -1,0 +1,5 @@
+build/
+sdk284/
+dist/
+*.dll
+*.log
