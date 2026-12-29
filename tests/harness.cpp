@@ -240,6 +240,10 @@ int main(int argc, char** argv) {
             printf("  %u particles, %d through the wall\n", n, through); Check(n > 400 && !through, "the wall stops the flame");
             std::vector<float> v; for (unsigned k = 0; k < n; k++) if (buf[k].life < .8f /* .6 s old, all have arrived */) { const float* q = buf[k].v; v.push_back(sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2])); }
             std::sort(v.begin(), v.end()); printf("  after the wall: half %.1f m/s, 90%% %.1f m/s\n", v[v.size() / 2], v[v.size() * 9 / 10]); Check(v[v.size() * 9 / 10] < 5, "it does not fly back");
+            // The splash, at the end of its visible life (.4 s after the hit): how far from its middle, along the surface.
+            const float hit = still ? .29f : .3f; const int u = 0, w2 = still ? 2 : 1; float c[2] = {0, 0}; std::vector<const float*> late; for (unsigned k = 0; k < n; k++) { const float age = 1.5f - buf[k].life; if (age > hit + .3f && age < hit + .4f) { late.push_back(buf[k].p); c[0] += buf[k].p[u]; c[1] += buf[k].p[w2]; } }
+            std::vector<float> r; for (const float* q : late) r.push_back(hypotf(q[u] - c[0] / late.size(), q[w2] - c[1] / late.size())); std::sort(r.begin(), r.end());
+            Check(r.size() > 10, "the splash has particles"); if (r.size() > 10) { printf("  splash: %u particles, half within %.2f m, 90%% within %.2f m, farthest %.2f m\n", (unsigned)r.size(), r[r.size() / 2], r[r.size() * 9 / 10], r.back()); Check(r[r.size() / 2] > .4f && r[r.size() * 9 / 10] < 1.3f, "it fans out, but not far"); }
             Call<void>(sc, Scene::ReleaseFluid, fl); if (wall) Call<void>(sc, Scene::ReleaseActor, wall);
         }
     }

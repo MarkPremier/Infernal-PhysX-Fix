@@ -285,6 +285,12 @@ void Bridge_AddParticles(void* h, const float* pos, unsigned ps, const float* ve
     d.bufferLife = (NxF32*)life; d.bufferLifeByteStride = ls;
     tf->f->addParticles(d);
 }
+void Bridge_PushParticles(void* h, const unsigned* ids, const float* dv, unsigned count) {
+    TwinFluid* tf = (TwinFluid*)h; if (!tf || !count) return; Wait(tf->scene);
+    NxParticleUpdateData d; d.forceMode = NX_VELOCITY_CHANGE; d.numUpdates = count;
+    d.bufferForce = (NxF32*)dv; d.bufferForceByteStride = 12; d.bufferId = (NxU32*)ids; d.bufferIdByteStride = 4;
+    tf->f->updateParticles(d);
+}
 void Bridge_ReleaseFluid(void* p, void* h) {
     TwinScene* t = (TwinScene*)p; TwinFluid* tf = (TwinFluid*)h; if (!t || !tf) return;
     Wait(t); t->s->releaseFluid(*tf->f); delete tf;

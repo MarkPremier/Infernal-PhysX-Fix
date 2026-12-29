@@ -189,7 +189,8 @@ public:
     // room. ownLife is 0 for all other fluids: they keep the game's own values.
     float ownLife = 0, afterTouch = 0, ownerTime = 0, lift = 0;
     struct Point { float x, y, z; }; std::vector<Point> touchedPos;          // only for the detailed log
-    std::vector<unsigned> touch; std::vector<float> touchedAt, lastLife;   // the last two by particle id
+    std::vector<unsigned> touch; std::vector<float> touchedAt, lastLife; std::vector<Vec3> lastVel;   // the last three by particle id
+    std::vector<unsigned> pushId; std::vector<Vec3> push;                  // see Spread
     float meanDensity = 0; Bounds bounds;
 
     Fluid(FxScene& s, const FluidDesc& desc) : userData(desc.userData), fx(s), d(desc) {
@@ -215,7 +216,7 @@ public:
                 ownLife = 1.5f; afterTouch = .4f; ownerTime = .08f;
             }
         }
-        if (ownLife > 0) { touch.resize(n); touchedAt.assign(n, -1); lastLife.assign(n, 0); touchedPos.resize(n); }
+        if (ownLife > 0) { touch.resize(n); touchedAt.assign(n, -1); lastLife.assign(n, 0); lastVel.assign(n, Vec3{0, 0, 0}); touchedPos.resize(n); }
     }
     // 0..1 of a particle's visible life; past 1 it is gone but not yet removed.
     float Age(unsigned i) const {
@@ -225,15 +226,31 @@ public:
         const float rest = afterTouch > 0 ? std::min(afterTouch, total - at) : total - at;
         return at / ownLife + (1 - at / ownLife) * (t - at) / rest;
     }
+    // A hit takes nearly all the speed that points into the surface, so the stream would end in a spot no wider than
+    // itself. A real flame fans out there: give each particle a small part of its speed back along the surface, once, in
+    // a direction of its own.
+    void Spread(unsigned i) {
+        const unsigned k = id[i]; const Vec3 v = ToVec(&vel[i * 3]), &o = lastVel[k]; Vec3 n = {v.x - o.x, v.y - o.y, v.z - o.z};
+        const float hit = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z); if (!(hit > .3f) || !Finite(hit)) return;
+        n = {n.x / hit, n.y / hit, n.z / hit};                                                                  // straight out of the surface
+        const unsigned h = (k * 2654435761u) ^ (GetTickCount() * 40503u); const float angle = (h >> 16) * (6.2831853f / 65536), speed = sqrtf(o.x * o.x + o.y * o.y + o.z * o.z) * (.09f + .15f * ((h & 1023) / 1023.f));
+        const Vec3 a = fabsf(n.y) < .9f ? Vec3{0, 1, 0} : Vec3{1, 0, 0}; Vec3 p = {a.y * n.z - a.z * n.y, a.z * n.x - a.x * n.z, a.x * n.y - a.y * n.x};
+        const float l = sqrtf(p.x * p.x + p.y * p.y + p.z * p.z), c = cosf(angle) * speed / l, s = sinf(angle) * speed / l;
+        const Vec3 q = {n.y * p.z - n.z * p.y, n.z * p.x - n.x * p.z, n.x * p.y - n.y * p.x};
+        pushId.push_back(k); push.push_back({p.x * c + q.x * s, p.y * c + q.y * s, p.z * c + q.z * s});
+    }
     void Touches(unsigned n) {
+        pushId.clear(); push.clear();
         const float total = emitters.empty() ? 0 : emitters[0]->getParticleLifetime();
         for (unsigned i = 0; i < n; i++) {
             const unsigned k = id[i]; if (k >= touchedAt.size()) continue;
-            if (life[i] > lastLife[k]) touchedAt[k] = -1;    // ids are used again for new particles
+            const bool fresh = life[i] > lastLife[k]; if (fresh) touchedAt[k] = -1;    // ids are used again for new particles
             lastLife[k] = life[i]; const float t = total - life[i];
             // It leaves right next to its wearer, so contact with a moving object counts only a little later.
-            if (touchedAt[k] < 0 && t < ownLife && ((touch[i] & 1) || ((touch[i] & 2) && t > ownerTime))) { touchedAt[k] = t; memcpy(&touchedPos[k], &pos[i * 3], 12); }
+            if (touchedAt[k] < 0 && t < ownLife && ((touch[i] & 1) || ((touch[i] & 2) && t > ownerTime))) { touchedAt[k] = t; memcpy(&touchedPos[k], &pos[i * 3], 12); if (!fresh) Spread(i); }
+            lastVel[k] = ToVec(&vel[i * 3]);
         }
+        if (!pushId.empty()) Bridge_PushParticles(twin, pushId.data(), &push[0].x, (unsigned)pushId.size());
     }
     BrFluid Bridge() {
         BrFluid b;

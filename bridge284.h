@@ -50,6 +50,7 @@ bool  Bridge_AddEmitter(void* fluid, const BrEmitter& e);
 void  Bridge_RemoveEmitter(void* fluid, unsigned index);
 void  Bridge_AddParticles(void* fluid, const float* pos, unsigned posStride, const float* vel, unsigned velStride,
                           const float* life, unsigned lifeStride, unsigned count);
+void  Bridge_PushParticles(void* fluid, const unsigned* ids, const float* velocityChanges, unsigned count);   // one time, on the next step
 void  Bridge_ReleaseFluid(void* scene, void* fluid);
 
 void  Bridge_Simulate(void* scene, float dt);
